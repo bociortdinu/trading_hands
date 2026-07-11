@@ -1,0 +1,6 @@
+.git
+.env*
+config/.env
+browser-auth/node_modules
+trading_hands
+*.log

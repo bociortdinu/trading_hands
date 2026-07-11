@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+
+      - name: Build
+        run: go build ./...
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test
+        run: go test -race ./...
+
+  browser-auth:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: browser-auth
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Set up Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: browser-auth/package-lock.json
+
+      - name: Install locked dependency without lifecycle scripts
+        run: npm ci --ignore-scripts
+
+      - name: Audit runtime dependency
+        run: npm audit --omit=dev --audit-level=high
+
+      - name: Validate launcher syntax
+        run: node --check launcher.mjs

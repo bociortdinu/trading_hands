@@ -1,0 +1,13 @@
+{
+  "name": "trading-hands-browser-auth",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "install-browser": "playwright-core install chromium",
+    "start": "node launcher.mjs",
+    "probe": "node launcher.mjs --probe"
+  },
+  "dependencies": {
+    "playwright-core": "1.58.2"
+  }
+}

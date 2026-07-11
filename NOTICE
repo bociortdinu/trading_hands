@@ -1,0 +1,4 @@
+The modern xStation CAS/CoreAPI protocol implementation was informed by the
+MIT-licensed projects "xtb-api-unofficial" and "xtb-api-unofficial-python"
+by Łukasz Lis (https://github.com/liskeee). This project is unofficial and is
+not affiliated with or endorsed by XTB S.A.

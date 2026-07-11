@@ -1,0 +1,8 @@
+.idea/
+
+*.log
+
+.env
+.env_local
+browser-auth/node_modules/
+trading_hands
