@@ -398,12 +398,16 @@ var periodIntervalMs = map[string]int64{
 	"M15": 900000, "H1": 3600000, "H4": 14400000, "D1": 86400000,
 }
 
-// maxCandleCount caps how many bars a single /candles request may ask for.
-const maxCandleCount = 2000
+const (
+	maxCandleCount = 10000 // upper bound a single /candles request may ask for
+	candlesPerPage = 2000  // XTB returns up to `number` per getNCandlesToDate call
+	maxCandlePages = 10    // pagination safety bound (maxCandlePages * candlesPerPage)
+)
 
 // GetCandles returns up to `count` CLOSED OHLCV bars for (symbol, period), oldest-first,
-// via the IXServerAPI.getNCandlesToDate command the xStation5 web client uses. Bars flagged
-// `complete:false` (the still-forming bar) are dropped. OHLC values are absolute prices.
+// via the IXServerAPI.getNCandlesToDate command the xStation5 web client uses. It paginates
+// BACKWARDS (walking lastCandleTime older) since XTB returns at most ~`number` bars per
+// call. Bars flagged `complete:false` (the still-forming bar) are dropped; OHLC are absolute.
 func (c *Client) GetCandles(ctx context.Context, symbol, period string, count int) (CandleSeries, error) {
 	interval, ok := periodIntervalMs[period]
 	if !ok {
@@ -420,16 +424,45 @@ func (c *Client) GetCandles(ctx context.Context, symbol, period string, count in
 	if err != nil {
 		return CandleSeries{}, errors.New("instrument asset class is not numeric")
 	}
-	res, err := c.sendIX(ctx, "getNCandlesToDate", map[string]any{
-		"getNCandlesToDate": map[string]any{
-			"symbol": instrument.Symbol, "quoteId": instrument.QuoteID, "assetClass": assetClass,
-			"interval": interval, "number": count, "lastCandleTime": time.Now().UnixMilli(),
-		},
-	})
-	if err != nil {
-		return CandleSeries{}, err
+
+	collected := make(map[int64]Candle, count)
+	lastCandleTime := time.Now().UnixMilli()
+	for pages := 0; pages < maxCandlePages && len(collected) < count; pages++ {
+		number := count - len(collected) + 1
+		if number > candlesPerPage {
+			number = candlesPerPage
+		}
+		res, err := c.sendIX(ctx, "getNCandlesToDate", map[string]any{
+			"getNCandlesToDate": map[string]any{
+				"symbol": instrument.Symbol, "quoteId": instrument.QuoteID, "assetClass": assetClass,
+				"interval": interval, "number": number, "lastCandleTime": lastCandleTime,
+			},
+		})
+		if err != nil {
+			return CandleSeries{}, err
+		}
+		page := candlesFromResponse(res)
+		if len(page) == 0 {
+			break
+		}
+		oldest := lastCandleTime
+		for _, cd := range page {
+			collected[cd.Time] = cd
+			if cd.Time < oldest {
+				oldest = cd.Time
+			}
+		}
+		if oldest >= lastCandleTime {
+			break // no older data returned -> reached the start of history
+		}
+		lastCandleTime = oldest
 	}
-	candles := candlesFromResponse(res)
+
+	candles := make([]Candle, 0, len(collected))
+	for _, cd := range collected {
+		candles = append(candles, cd)
+	}
+	sort.Slice(candles, func(i, j int) bool { return candles[i].Time < candles[j].Time })
 	if len(candles) > count {
 		candles = candles[len(candles)-count:]
 	}
