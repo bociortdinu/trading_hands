@@ -5,10 +5,15 @@
 // so the gRPC method path + protobuf payloads can be read off), and tries to open the
 // account History view to trigger the calls.
 //
-//   cd browser-auth && node capture-ipax.mjs        # -> ipax-frames.jsonl
+//   cd browser-auth && node capture-ipax.mjs        # -> ipax-frames.jsonl (mode 0600)
 //
 // Credentials from ../config/.env (XTB_EMAIL, XTB_PASSWORD, XTB_ACCOUNT_NUMBER). Only ipax
 // request/response metadata + bodies are written to the file.
+//
+// SECURITY: the output is created 0600 (owner-only) and secret HEADER values (authorization,
+// cookie, *token*, api-key) are redacted. The protobuf BODIES are kept verbatim (that IS the
+// protocol we reverse-engineer) and can still embed an access token (GetClosedPositions field
+// 8). Treat ipax-frames.jsonl as a secret: it is gitignored — `shred -u` it after use.
 
 import { chromium } from 'playwright-core';
 import { createHash } from 'node:crypto';
@@ -38,7 +43,20 @@ if (!email || !email.includes('@') || !password || !/^\d+$/.test(accountNumber |
 }
 
 const fingerprint = createHash('sha256').update('xStation5/2.94.1 (Linux x86_64)').digest('hex').toUpperCase();
-writeFileSync(OUT, '');
+// Owner-only (0600) from creation: this file records ipax request/response metadata that can
+// carry bearer tokens / cookies. mode on writeFileSync only applies when the file is created.
+writeFileSync(OUT, '', { mode: 0o600 });
+
+// Redact secrets from captured headers. We keep header NAMES (the gRPC method + content-types
+// are what we need) but replace the VALUES of anything that can authenticate as the user.
+const SECRET_HEADER = /^(authorization|cookie|set-cookie|x-.*token.*|.*-auth.*|.*api-?key.*)$/i;
+function redactHeaders(headers) {
+  const out = {};
+  for (const [k, v] of Object.entries(headers || {})) {
+    out[k] = SECRET_HEADER.test(k) ? '[REDACTED]' : v;
+  }
+  return out;
+}
 
 const browser = await chromium.launch({ headless: true, args: ['--disable-blink-features=AutomationControlled'] });
 let context;
@@ -61,7 +79,7 @@ try {
     let body = '';
     try { const d = req.postDataBuffer(); if (d) body = d.toString('base64'); } catch {}
     appendFileSync(OUT, JSON.stringify({ kind: 'req', method: req.method(), url: req.url(),
-      headers: req.headers(), body }) + '\n');
+      headers: redactHeaders(req.headers()), body }) + '\n');
     console.error(`[ipax req] ${req.method()} ${new URL(req.url()).pathname}`);
   });
   page.on('response', async (resp) => {
@@ -69,7 +87,7 @@ try {
     let body = '';
     try { const b = await resp.body(); if (b) body = b.toString('base64'); } catch {}
     appendFileSync(OUT, JSON.stringify({ kind: 'resp', status: resp.status(), url: resp.url(),
-      headers: await resp.allHeaders().catch(() => ({})), body }) + '\n');
+      headers: redactHeaders(await resp.allHeaders().catch(() => ({}))), body }) + '\n');
     console.error(`[ipax resp] ${resp.status()} ${new URL(resp.url()).pathname}`);
   });
 
