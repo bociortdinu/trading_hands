@@ -17,7 +17,7 @@
 
 import { chromium } from 'playwright-core';
 import { createHash } from 'node:crypto';
-import { readFileSync, writeFileSync, appendFileSync } from 'node:fs';
+import { readFileSync, writeFileSync, appendFileSync, chmodSync } from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
 
@@ -43,9 +43,11 @@ if (!email || !email.includes('@') || !password || !/^\d+$/.test(accountNumber |
 }
 
 const fingerprint = createHash('sha256').update('xStation5/2.94.1 (Linux x86_64)').digest('hex').toUpperCase();
-// Owner-only (0600) from creation: this file records ipax request/response metadata that can
-// carry bearer tokens / cookies. mode on writeFileSync only applies when the file is created.
+// Owner-only (0600): this file records ipax request/response metadata that can carry bearer
+// tokens / cookies. `mode` on writeFileSync only applies when the file is CREATED, so also
+// chmod an already-existing (e.g. 0644) file down to 0600 before we write anything to it.
 writeFileSync(OUT, '', { mode: 0o600 });
+chmodSync(OUT, 0o600);
 
 // Redact secrets from captured headers. We keep header NAMES (the gRPC method + content-types
 // are what we need) but replace the VALUES of anything that can authenticate as the user.
