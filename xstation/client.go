@@ -135,7 +135,19 @@ func (c *Client) establish(ctx context.Context) error {
 		}
 		return errors.New("xStation WebSocket connection failed")
 	}
+	// Close() can land while we are dialling (ticketFn + dialFn are slow network calls, and the
+	// `closed` check at the top of establish is long stale by now). Re-check UNDER connMu, the
+	// same lock Close takes to tear the socket down, so the two orderings are both safe:
+	//   - we win the lock  -> we install conn, then Close sees it and closes it;
+	//   - Close wins       -> closed is already true, so we close this conn ourselves and never
+	//                         install it.
+	// Without this a shutdown could leave a live socket (and its readLoop) behind forever.
 	c.connMu.Lock()
+	if c.closed.Load() {
+		c.connMu.Unlock()
+		conn.Close()
+		return errors.New("xStation client is closed")
+	}
 	c.conn = conn
 	c.connMu.Unlock()
 	go c.readLoop(conn)
@@ -235,9 +247,13 @@ func (c *Client) Close() error {
 		c.closed.Store(true)
 		c.alive.Store(false)
 		close(c.done)
-		c.connMu.RLock()
+		// WRITE lock (not RLock): this must be mutually exclusive with establish's install step,
+		// which re-checks `closed` under the same lock. `closed` is stored BEFORE we take it, so
+		// an establish that acquires the lock after us always observes the shutdown.
+		c.connMu.Lock()
 		conn := c.conn
-		c.connMu.RUnlock()
+		c.conn = nil
+		c.connMu.Unlock()
 		if conn != nil {
 			err = conn.Close()
 		}

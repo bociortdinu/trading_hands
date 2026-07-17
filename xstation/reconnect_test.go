@@ -243,6 +243,41 @@ func TestAccountIsRaceFreeAcrossReconnect(t *testing.T) {
 	}
 }
 
+// Close() while a dial is ALREADY IN FLIGHT. establish checks `closed` before ticketFn/dialFn,
+// but those are slow network calls — by the time the socket comes back that check is stale, and
+// the connection would be installed AFTER shutdown, leaving a live socket and its readLoop
+// running forever. The re-check happens under connMu, the same lock Close takes.
+func TestCloseDuringAnInFlightDialLeavesNoConnectionBehind(t *testing.T) {
+	m := newMockCoreAPI(t, "12345678")
+	c := mockedClient(t, m, time.Hour)
+
+	dialing := make(chan struct{})
+	release := make(chan struct{})
+	realDial := c.dialFn
+	c.dialFn = func(ctx context.Context, u string) (*websocket.Conn, *http.Response, error) {
+		close(dialing)
+		<-release // hold the dial open so Close() lands in the middle of it
+		return realDial(ctx, u)
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- c.establish(context.Background()) }()
+
+	<-dialing
+	c.Close()      // shutdown arrives while the dial is still outstanding
+	close(release) // now let the dial complete
+
+	if err := <-done; err == nil {
+		t.Fatal("establish must fail once the client has been closed mid-dial")
+	}
+	if conn := c.currentConn(); conn != nil {
+		t.Fatal("a connection was installed AFTER Close: shutdown leaked a live socket")
+	}
+	if c.Alive() {
+		t.Fatal("a closed client must not be alive")
+	}
+}
+
 func TestCloseStopsReconnecting(t *testing.T) {
 	m := newMockCoreAPI(t, "12345678")
 	c := mockedClient(t, m, 20*time.Millisecond)
