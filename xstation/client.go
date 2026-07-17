@@ -54,7 +54,14 @@ type Client struct {
 	alive       atomic.Bool // is the current CoreAPI session usable
 	reconnectMu sync.Mutex  // serializes reconnect attempts
 
-	account Account
+	// Seams for tests ONLY (package-private, set by NewClient to the real implementations).
+	// They exist so reconnect can be exercised against a mock CoreAPI server; the endpoint
+	// allowlist in NewClient still applies to every real caller and is NOT weakened.
+	dialFn   func(ctx context.Context, urlStr string) (*websocket.Conn, *http.Response, error)
+	ticketFn func(ctx context.Context, tgt string) (string, error)
+
+	accountMu sync.RWMutex // guards account: parseLogin REWRITES it on every reconnect
+	account   Account
 
 	instrumentsMu sync.RWMutex
 	instruments   map[string]Instrument
@@ -80,12 +87,18 @@ func NewClient(cfg Config) (*Client, error) {
 	if cfg.KeepAliveInterval <= 0 {
 		cfg.KeepAliveInterval = 15 * time.Second
 	}
-	return &Client{
+	c := &Client{
 		cfg:         cfg,
 		pending:     make(map[string]pendingCall),
 		done:        make(chan struct{}),
 		instruments: make(map[string]Instrument),
-	}, nil
+	}
+	c.ticketFn = getServiceTicket
+	c.dialFn = func(ctx context.Context, urlStr string) (*websocket.Conn, *http.Response, error) {
+		dialer := websocket.Dialer{HandshakeTimeout: cfg.RequestTimeout}
+		return dialer.DialContext(ctx, urlStr, nil)
+	}
+	return c, nil
 }
 
 func (c *Client) Connect(ctx context.Context) error {
@@ -103,7 +116,7 @@ func (c *Client) establish(ctx context.Context) error {
 	if c.closed.Load() {
 		return errors.New("xStation client is closed")
 	}
-	ticket, err := getServiceTicket(ctx, c.cfg.TGT)
+	ticket, err := c.ticketFn(ctx, c.cfg.TGT)
 	if err != nil {
 		return err
 	}
@@ -114,8 +127,7 @@ func (c *Client) establish(ctx context.Context) error {
 	}
 	c.connMu.Unlock()
 
-	dialer := websocket.Dialer{HandshakeTimeout: c.cfg.RequestTimeout}
-	conn, resp, err := dialer.DialContext(ctx, c.cfg.URL, nil)
+	conn, resp, err := c.dialFn(ctx, c.cfg.URL)
 	if err != nil {
 		if resp != nil {
 			resp.Body.Close()
@@ -165,7 +177,17 @@ func (c *Client) keepaliveLoop() {
 				return
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), c.cfg.RequestTimeout)
-			_, err := c.GetBalance(ctx) // heartbeat: keeps the session active AND probes liveness
+			// Heartbeat: keeps the session active AND probes liveness.
+			//
+			// KNOWN, UNVERIFIED: GetBalance uses getAndSubscribeElement(eid 1043) and never
+			// unsubscribes, so this re-subscribes on every tick. Whether the server accumulates
+			// a subscription per call (a leak) or treats a repeat for the same eid as idempotent
+			// is NOT established — sessions have held for hours without visible degradation,
+			// which is suggestive but not proof. `unsubscribeElement` IS a real command (GetQuote
+			// uses it for eid 2, keyed by symbol), but the keyless shape an eid-1043 unsubscribe
+			// would need has never been exercised against the live API. Verify against a live
+			// session before "fixing" this; do not ship a guessed command shape.
+			_, err := c.GetBalance(ctx)
 			cancel()
 			if err != nil {
 				// A failed heartbeat means the session is not usable even if the socket is
@@ -224,7 +246,12 @@ func (c *Client) Close() error {
 	return err
 }
 
-func (c *Client) Account() Account { return c.account }
+// Account is safe to call concurrently with a reconnect (parseLogin rewrites it on each login).
+func (c *Client) Account() Account {
+	c.accountMu.RLock()
+	defer c.accountMu.RUnlock()
+	return c.account
+}
 
 // Alive reports whether the CoreAPI session is currently usable (true only between a
 // successful login and the next detected drop). Used by the /status healthcheck.
@@ -237,6 +264,7 @@ func (c *Client) GetBalance(ctx context.Context) (Balance, error) {
 	if err != nil {
 		return Balance{}, err
 	}
+	acct := c.Account() // read once under the lock: a reconnect can rewrite it concurrently
 	for _, element := range extractElements(res) {
 		value := asMap(element["value"])
 		balance := asMap(value["xtotalbalance"])
@@ -245,8 +273,8 @@ func (c *Client) GetBalance(ctx context.Context) (Balance, error) {
 		}
 		return Balance{
 			Balance: number(balance["balance"]), Equity: number(balance["equity"]),
-			FreeMargin: number(balance["freeMargin"]), Currency: c.account.Currency,
-			Account: c.account.Number,
+			FreeMargin: number(balance["freeMargin"]), Currency: acct.Currency,
+			Account: acct.Number,
 		}, nil
 	}
 	return Balance{}, errors.New("balance data missing from CoreAPI response")
@@ -758,7 +786,9 @@ func (c *Client) parseLogin(res response) error {
 			account := asMap(raw)
 			wt := asMap(account["wtAccountId"])
 			if stringValue(wt["accountNo"]) == c.cfg.AccountNumber {
+				c.accountMu.Lock()
 				c.account = Account{Number: c.cfg.AccountNumber, Currency: stringValue(account["currency"])}
+				c.accountMu.Unlock()
 				return nil
 			}
 		}
