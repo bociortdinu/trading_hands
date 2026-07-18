@@ -80,7 +80,9 @@ func main() {
 		Orders:      model.OrderService{DB: db},
 		Users:       userService,
 	}
-	accountC := controller.AccountController{Client: xstationClient, Logger: logger}
+	accountC := controller.AccountController{
+		Client: xstationClient, Logger: logger, TradingEnabled: cfg.XStation.TradingEnabled,
+	}
 	router := setupHTTPRouter(logger, purchaseC, accountC)
 	srv := runHTTPServer(cfg.HTTP.Address, router, logger, cancel)
 

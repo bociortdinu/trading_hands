@@ -52,8 +52,9 @@ func (c AccountController) Instruments(w http.ResponseWriter, r *http.Request) {
 }
 
 type AccountController struct {
-	Client ReadClient
-	Logger *slog.Logger
+	Client         ReadClient
+	Logger         *slog.Logger
+	TradingEnabled bool
 }
 
 func (c AccountController) Status(w http.ResponseWriter, r *http.Request) {
@@ -66,6 +67,7 @@ func (c AccountController) Status(w http.ResponseWriter, r *http.Request) {
 	}
 	helper.Response{Logger: c.Logger, Writer: w}.WriteJSON(r.Context(), status, map[string]any{
 		"connected": alive, "account": c.Client.Account().Number, "environment": "demo",
+		"trading_enabled": c.TradingEnabled,
 	})
 }
 

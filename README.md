@@ -77,9 +77,11 @@ npm ci --ignore-scripts
 npm run install-browser
 ```
 
-The launcher invokes Go through `$GO_BINARY` (a Go 1.26 binary). If `go 1.26` is
-already on your `PATH`, set `GO_BINARY=$(command -v go)`; otherwise point it at
-your Go 1.26 install.
+The launcher runs Go as `$GO_BINARY`, defaulting to `go` on your `PATH`. Set
+`GO_BINARY=$(command -v go)` only to pin a specific install. The launcher
+**validates Go (`go version`) before it opens the browser**, so a missing or
+broken toolchain fails immediately — never after a one-time XTB ticket has
+already been spent.
 
 ## Running
 
@@ -99,7 +101,7 @@ The server binds to `127.0.0.1:4000` by default.
 
 | Method & path            | Purpose                                            |
 | ------------------------ | -------------------------------------------------- |
-| `GET  /status`           | Connection + account summary                       |
+| `GET  /status`           | Connection, account, environment + trading safety flag |
 | `GET  /balance`          | Balance, equity, free margin                       |
 | `GET  /positions`        | Open positions                                     |
 | `GET  /quote/{symbol}`   | Live bid/ask for an **exact** symbol               |
@@ -170,9 +172,11 @@ go test ./...
 go vet ./...
 go build ./...
 cd browser-auth && npm audit
+cd browser-auth && npm test   # go-runner: Go-absent + Go-dies-before-ticket-read paths
 ```
 
-Unit tests never read `config/.env` or contact XTB. The browser probe performs
+Unit tests never read `config/.env` or contact XTB. The `browser-auth` node
+tests mock `child_process`, so they run offline without Go, Chromium, or XTB. The browser probe performs
 real authentication against the demo account but sends no market-data or trading
 command.
 
