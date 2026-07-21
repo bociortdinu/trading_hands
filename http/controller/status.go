@@ -55,6 +55,10 @@ type AccountController struct {
 	Client         ReadClient
 	Logger         *slog.Logger
 	TradingEnabled bool
+	// TradingVolume is the lot size EVERY order uses. It is published because the caller cannot
+	// influence it — PurchaseHandler ignores the request's `allocation` and uses this — so a
+	// client that wants a position-size ceiling has to be able to read the real value.
+	TradingVolume  float64
 }
 
 func (c AccountController) Status(w http.ResponseWriter, r *http.Request) {
@@ -67,7 +71,7 @@ func (c AccountController) Status(w http.ResponseWriter, r *http.Request) {
 	}
 	helper.Response{Logger: c.Logger, Writer: w}.WriteJSON(r.Context(), status, map[string]any{
 		"connected": alive, "account": c.Client.Account().Number, "environment": "demo",
-		"trading_enabled": c.TradingEnabled,
+		"trading_enabled": c.TradingEnabled, "trading_volume": c.TradingVolume,
 	})
 }
 

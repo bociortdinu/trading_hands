@@ -82,6 +82,7 @@ func main() {
 	}
 	accountC := controller.AccountController{
 		Client: xstationClient, Logger: logger, TradingEnabled: cfg.XStation.TradingEnabled,
+		TradingVolume: cfg.Trading.Volume,
 	}
 	router := setupHTTPRouter(logger, purchaseC, accountC)
 	srv := runHTTPServer(cfg.HTTP.Address, router, logger, cancel)
