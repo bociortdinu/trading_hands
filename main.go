@@ -80,7 +80,10 @@ func main() {
 		Orders:      model.OrderService{DB: db},
 		Users:       userService,
 	}
-	accountC := controller.AccountController{Client: xstationClient, Logger: logger}
+	accountC := controller.AccountController{
+		Client: xstationClient, Logger: logger, TradingEnabled: cfg.XStation.TradingEnabled,
+		TradingVolume: cfg.Trading.Volume,
+	}
 	router := setupHTTPRouter(logger, purchaseC, accountC)
 	srv := runHTTPServer(cfg.HTTP.Address, router, logger, cancel)
 
@@ -157,6 +160,7 @@ func setupHTTPRouter(logger *slog.Logger, purchaseC controller.Purchase, account
 	r.Get("/balance", accountC.Balance)
 	r.Get("/positions", accountC.Positions)
 	r.Get("/quote/{symbol}", accountC.Quote)
+	r.Get("/candles/{symbol}/{period}", accountC.Candles)
 	r.Get("/instruments/{query}", accountC.Instruments)
 	r.Post("/purchase", purchaseC.PurchaseHandler)
 	r.Post("/close/{id}", purchaseC.CloseHandler)

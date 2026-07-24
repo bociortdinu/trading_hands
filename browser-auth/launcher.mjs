@@ -1,9 +1,9 @@
 import { chromium } from 'playwright-core';
-import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
+import { resolveGoBinary, spawnGoWithTicket } from './go-runner.mjs';
 
 const projectRoot = path.resolve(process.cwd(), '..');
 const envText = readFileSync(path.join(projectRoot, 'config', '.env'), 'utf8');
@@ -30,6 +30,16 @@ const fingerprint = createHash('sha256')
   .update('xStation5/2.94.1 (Linux x86_64)')
   .digest('hex')
   .toUpperCase();
+
+// Validate Go BEFORE the browser login: the browser consumes a one-time XTB ticket, so a missing
+// or broken Go must fail here — never after we have already spent that ticket.
+let goBinary;
+try {
+  goBinary = resolveGoBinary();
+} catch (error) {
+  console.error(`FAILED: ${error instanceof Error ? error.message : String(error)}`);
+  process.exit(1);
+}
 
 const browser = await chromium.launch({
   headless: true,
@@ -163,18 +173,20 @@ try {
   await browser.close();
 
   const probeOnly = process.argv.includes('--probe');
-  const goBinary = process.env.GO_BINARY || '/tmp/trader-go1265/go/bin/go';
   const goArgs = probeOnly ? ['run', './cmd/xtbprobe'] : ['run', '.'];
   const databaseHost = !process.env.PSQL_HOST || process.env.PSQL_HOST === 'db' ? '127.0.0.1' : process.env.PSQL_HOST;
   const databasePort = databaseHost === '127.0.0.1' && process.env.PSQL_PORT === '5432' ? '5433' : (process.env.PSQL_PORT || '5433');
   console.log(probeOnly ? 'Go: starting read-only authentication probe' : 'Go: starting consolidated trading_hands service');
-  const child = spawn(goBinary, goArgs, {
+  const exitCode = await spawnGoWithTicket({
+    goBinary,
+    args: goArgs,
     cwd: projectRoot,
+    ticket: result.tgt,
     env: {
-      PATH: `/tmp/trader-go1265/go/bin:/usr/bin:/bin`,
-      HOME: '/tmp/trader-test-home',
-      GOPATH: '/tmp/trader-test-gopath',
-      GOCACHE: '/tmp/trader-test-gocache',
+      PATH: process.env.PATH || '/usr/local/bin:/usr/bin:/bin',
+      HOME: process.env.HOME || '/tmp/trader-test-home',
+      GOPATH: process.env.GOPATH || '/tmp/trader-test-gopath',
+      GOCACHE: process.env.GOCACHE || '/tmp/trader-test-gocache',
       GOTOOLCHAIN: 'local',
       XTB_TGT_FD: '3',
       XTB_ACCOUNT_NUMBER: accountNumber,
@@ -191,12 +203,6 @@ try {
       DB_CONNECTION_MAX_ATTEMPTS: process.env.DB_CONNECTION_MAX_ATTEMPTS || '10',
       DB_CONNECTION_NEXT_TRY_TIME_SEC: process.env.DB_CONNECTION_NEXT_TRY_TIME_SEC || '2',
     },
-    stdio: ['inherit', 'inherit', 'inherit', 'pipe'],
-  });
-  child.stdio[3].end(result.tgt);
-  const exitCode = await new Promise((resolve, reject) => {
-    child.once('error', reject);
-    child.once('exit', (code) => resolve(code ?? 1));
   });
   process.exitCode = exitCode;
 } catch (error) {

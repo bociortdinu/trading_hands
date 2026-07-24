@@ -43,7 +43,7 @@ You do not need to act on this, but it explains behavior you will observe:
 #### `GET /status`
 Connection and account summary.
 ```json
-{ "connected": true, "account": "21842412", "environment": "demo" }
+{ "connected": true, "account": "21842412", "environment": "demo", "trading_enabled": false }
 ```
 
 #### `GET /balance`
@@ -172,7 +172,7 @@ primary signal; the message is human-oriented.
 ## 4. Recommended agent loop
 
 ```
-1. GET /status                     → confirm connected + demo.
+1. GET /status                     → confirm connected + demo + trading_enabled=false.
 2. Resolve instrument:
    GET /instruments/{query}        → pick exact `symbol`;
                                       require tradeable==true and session_type==1;

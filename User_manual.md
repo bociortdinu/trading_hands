@@ -185,3 +185,14 @@ A success returns `{"accepted":true,...}` and the position disappears from
   as a learning/experimentation tool, not a dependable production system.
 - **Turn trading back off** (`TRADING_ENABLED=false`) when you're done experimenting
   if you want to be sure nothing places orders.
+
+## Running the stack with Docker Compose
+
+The service reads its configuration from `config/.env`, so pass it explicitly:
+
+```bash
+sudo docker compose --env-file config/.env up -d     # start
+sudo docker compose --env-file config/.env ps        # status
+sudo docker compose --env-file config/.env logs -f   # follow logs
+sudo docker compose --env-file config/.env down      # stop
+```

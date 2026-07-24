@@ -5,11 +5,12 @@ import "time"
 const DemoURL = "wss://api5demoa.x-station.eu/v1/xstation"
 
 type Config struct {
-	URL            string
-	AccountNumber  string
-	TGT            string
-	TradingEnabled bool
-	RequestTimeout time.Duration
+	URL               string
+	AccountNumber     string
+	TGT               string
+	TradingEnabled    bool
+	RequestTimeout    time.Duration
+	KeepAliveInterval time.Duration // heartbeat spacing to keep the CoreAPI session alive
 }
 
 type Account struct {
@@ -56,6 +57,25 @@ type Quote struct {
 	Bid    float64 `json:"bid"`
 	Ask    float64 `json:"ask"`
 	Time   int64   `json:"time,omitempty"`
+}
+
+// Candle is one CLOSED OHLCV bar. Time is the bar OPEN time in Unix ms (UTC), matching
+// the CoreAPI xRateInfos `time`. Field tags use the compact shape trading_brain expects.
+type Candle struct {
+	Time   int64   `json:"t"`
+	Open   float64 `json:"o"`
+	High   float64 `json:"h"`
+	Low    float64 `json:"l"`
+	Close  float64 `json:"c"`
+	Volume float64 `json:"v"`
+}
+
+// CandleSeries is the /candles response: closed bars, oldest-first, for one (symbol, period).
+type CandleSeries struct {
+	Symbol     string   `json:"symbol"`
+	Period     string   `json:"period"`
+	IntervalMs int64    `json:"interval_ms"`
+	Candles    []Candle `json:"candles"`
 }
 
 type Side string

@@ -6,3 +6,5 @@
 .env_local
 browser-auth/node_modules/
 trading_hands
+browser-auth/chart-frames.jsonl
+browser-auth/ipax-frames.jsonl

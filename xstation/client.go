@@ -9,6 +9,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -40,16 +41,27 @@ type callResult struct {
 type Client struct {
 	cfg Config
 
-	conn      *websocket.Conn
-	writeMu   sync.Mutex
-	tradeMu   sync.Mutex
-	pendingMu sync.Mutex
-	pending   map[string]pendingCall
-	sequence  atomic.Uint64
-	done      chan struct{}
-	closeOnce sync.Once
+	connMu      sync.RWMutex // guards conn (swapped on reconnect)
+	conn        *websocket.Conn
+	writeMu     sync.Mutex
+	tradeMu     sync.Mutex
+	pendingMu   sync.Mutex
+	pending     map[string]pendingCall
+	sequence    atomic.Uint64
+	done        chan struct{}
+	closeOnce   sync.Once
+	closed      atomic.Bool // permanent shutdown requested (Close)
+	alive       atomic.Bool // is the current CoreAPI session usable
+	reconnectMu sync.Mutex  // serializes reconnect attempts
 
-	account Account
+	// Seams for tests ONLY (package-private, set by NewClient to the real implementations).
+	// They exist so reconnect can be exercised against a mock CoreAPI server; the endpoint
+	// allowlist in NewClient still applies to every real caller and is NOT weakened.
+	dialFn   func(ctx context.Context, urlStr string) (*websocket.Conn, *http.Response, error)
+	ticketFn func(ctx context.Context, tgt string) (string, error)
+
+	accountMu sync.RWMutex // guards account: parseLogin REWRITES it on every reconnect
+	account   Account
 
 	instrumentsMu sync.RWMutex
 	instruments   map[string]Instrument
@@ -72,21 +84,50 @@ func NewClient(cfg Config) (*Client, error) {
 	if cfg.RequestTimeout <= 0 {
 		cfg.RequestTimeout = 15 * time.Second
 	}
-	return &Client{
+	if cfg.KeepAliveInterval <= 0 {
+		cfg.KeepAliveInterval = 15 * time.Second
+	}
+	c := &Client{
 		cfg:         cfg,
 		pending:     make(map[string]pendingCall),
 		done:        make(chan struct{}),
 		instruments: make(map[string]Instrument),
-	}, nil
+	}
+	c.ticketFn = getServiceTicket
+	c.dialFn = func(ctx context.Context, urlStr string) (*websocket.Conn, *http.Response, error) {
+		dialer := websocket.Dialer{HandshakeTimeout: cfg.RequestTimeout}
+		return dialer.DialContext(ctx, urlStr, nil)
+	}
+	return c, nil
 }
 
 func (c *Client) Connect(ctx context.Context) error {
-	ticket, err := getServiceTicket(ctx, c.cfg.TGT)
+	if err := c.establish(ctx); err != nil {
+		return err
+	}
+	go c.keepaliveLoop()
+	return nil
+}
+
+// establish (re)opens the CoreAPI WebSocket and logs in. Reused by Connect and by the
+// keepalive loop's reconnect. Any existing connection is dropped first; on success the
+// session is marked alive. On failure the caller decides whether to retry.
+func (c *Client) establish(ctx context.Context) error {
+	if c.closed.Load() {
+		return errors.New("xStation client is closed")
+	}
+	ticket, err := c.ticketFn(ctx, c.cfg.TGT)
 	if err != nil {
 		return err
 	}
-	dialer := websocket.Dialer{HandshakeTimeout: c.cfg.RequestTimeout}
-	conn, resp, err := dialer.DialContext(ctx, c.cfg.URL, nil)
+	// Drop any existing connection; its readLoop observes the closure and exits.
+	c.connMu.Lock()
+	if c.conn != nil {
+		c.conn.Close()
+	}
+	c.connMu.Unlock()
+
+	conn, resp, err := c.dialFn(ctx, c.cfg.URL)
 	if err != nil {
 		if resp != nil {
 			resp.Body.Close()
@@ -94,8 +135,22 @@ func (c *Client) Connect(ctx context.Context) error {
 		}
 		return errors.New("xStation WebSocket connection failed")
 	}
+	// Close() can land while we are dialling (ticketFn + dialFn are slow network calls, and the
+	// `closed` check at the top of establish is long stale by now). Re-check UNDER connMu, the
+	// same lock Close takes to tear the socket down, so the two orderings are both safe:
+	//   - we win the lock  -> we install conn, then Close sees it and closes it;
+	//   - Close wins       -> closed is already true, so we close this conn ourselves and never
+	//                         install it.
+	// Without this a shutdown could leave a live socket (and its readLoop) behind forever.
+	c.connMu.Lock()
+	if c.closed.Load() {
+		c.connMu.Unlock()
+		conn.Close()
+		return errors.New("xStation client is closed")
+	}
 	c.conn = conn
-	go c.readLoop()
+	c.connMu.Unlock()
+	go c.readLoop(conn)
 
 	if _, err := c.send(ctx, "register", map[string]any{
 		"registerClientInfo": map[string]any{"clientInfo": map[string]any{
@@ -104,7 +159,6 @@ func (c *Client) Connect(ctx context.Context) error {
 			"apiVersion": "2.73.0", "osType": 0, "deviceType": 1,
 		}},
 	}, false); err != nil {
-		c.Close()
 		return fmt.Errorf("register client: %w", err)
 	}
 
@@ -112,29 +166,112 @@ func (c *Client) Connect(ctx context.Context) error {
 		"logonWithServiceTicket": map[string]string{"serviceTicket": ticket},
 	}, false)
 	if err != nil {
-		c.Close()
 		return fmt.Errorf("login with service ticket: %w", err)
 	}
 	if err := c.parseLogin(login); err != nil {
-		c.Close()
 		return err
 	}
+	c.alive.Store(true)
 	return nil
+}
+
+// keepaliveLoop sends a lightweight heartbeat on a fixed interval so the CoreAPI session
+// never idles out, and reconnects if the heartbeat fails (a dropped session).
+func (c *Client) keepaliveLoop() {
+	ticker := time.NewTicker(c.cfg.KeepAliveInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-c.done:
+			return
+		case <-ticker.C:
+			if c.closed.Load() {
+				return
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), c.cfg.RequestTimeout)
+			// Heartbeat: keeps the session active AND probes liveness.
+			//
+			// KNOWN, UNVERIFIED: GetBalance uses getAndSubscribeElement(eid 1043) and never
+			// unsubscribes, so this re-subscribes on every tick. Whether the server accumulates
+			// a subscription per call (a leak) or treats a repeat for the same eid as idempotent
+			// is NOT established — sessions have held for hours without visible degradation,
+			// which is suggestive but not proof. `unsubscribeElement` IS a real command (GetQuote
+			// uses it for eid 2, keyed by symbol), but the keyless shape an eid-1043 unsubscribe
+			// would need has never been exercised against the live API. Verify against a live
+			// session before "fixing" this; do not ship a guessed command shape.
+			_, err := c.GetBalance(ctx)
+			cancel()
+			if err != nil {
+				// A failed heartbeat means the session is not usable even if the socket is
+				// still open (e.g. a request timeout). Mark it dead so reconnect proceeds
+				// (reconnect() no-ops while alive is true).
+				c.alive.Store(false)
+				c.reconnect()
+			}
+		}
+	}
+}
+
+// reconnect re-establishes the session with bounded backoff. Serialized, and a no-op if the
+// session was already recovered (alive) so a burst of heartbeat failures reconnects once.
+func (c *Client) reconnect() {
+	c.reconnectMu.Lock()
+	defer c.reconnectMu.Unlock()
+	if c.closed.Load() || c.alive.Load() {
+		return
+	}
+	backoff := time.Second
+	for attempt := 0; attempt < 5 && !c.closed.Load(); attempt++ {
+		ctx, cancel := context.WithTimeout(context.Background(), c.cfg.RequestTimeout)
+		err := c.establish(ctx)
+		cancel()
+		if err == nil {
+			return
+		}
+		time.Sleep(backoff)
+		if backoff < 30*time.Second {
+			backoff *= 2
+		}
+	}
+}
+
+func (c *Client) currentConn() *websocket.Conn {
+	c.connMu.RLock()
+	defer c.connMu.RUnlock()
+	return c.conn
 }
 
 func (c *Client) Close() error {
 	var err error
 	c.closeOnce.Do(func() {
+		c.closed.Store(true)
+		c.alive.Store(false)
 		close(c.done)
-		if c.conn != nil {
-			err = c.conn.Close()
+		// WRITE lock (not RLock): this must be mutually exclusive with establish's install step,
+		// which re-checks `closed` under the same lock. `closed` is stored BEFORE we take it, so
+		// an establish that acquires the lock after us always observes the shutdown.
+		c.connMu.Lock()
+		conn := c.conn
+		c.conn = nil
+		c.connMu.Unlock()
+		if conn != nil {
+			err = conn.Close()
 		}
 		c.failPending()
 	})
 	return err
 }
 
-func (c *Client) Account() Account { return c.account }
+// Account is safe to call concurrently with a reconnect (parseLogin rewrites it on each login).
+func (c *Client) Account() Account {
+	c.accountMu.RLock()
+	defer c.accountMu.RUnlock()
+	return c.account
+}
+
+// Alive reports whether the CoreAPI session is currently usable (true only between a
+// successful login and the next detected drop). Used by the /status healthcheck.
+func (c *Client) Alive() bool { return c.alive.Load() }
 
 func (c *Client) GetBalance(ctx context.Context) (Balance, error) {
 	res, err := c.send(ctx, "balance", map[string]any{
@@ -143,6 +280,7 @@ func (c *Client) GetBalance(ctx context.Context) (Balance, error) {
 	if err != nil {
 		return Balance{}, err
 	}
+	acct := c.Account() // read once under the lock: a reconnect can rewrite it concurrently
 	for _, element := range extractElements(res) {
 		value := asMap(element["value"])
 		balance := asMap(value["xtotalbalance"])
@@ -151,8 +289,8 @@ func (c *Client) GetBalance(ctx context.Context) (Balance, error) {
 		}
 		return Balance{
 			Balance: number(balance["balance"]), Equity: number(balance["equity"]),
-			FreeMargin: number(balance["freeMargin"]), Currency: c.account.Currency,
-			Account: c.account.Number,
+			FreeMargin: number(balance["freeMargin"]), Currency: acct.Currency,
+			Account: acct.Number,
 		}, nil
 	}
 	return Balance{}, errors.New("balance data missing from CoreAPI response")
@@ -205,24 +343,60 @@ func (c *Client) FindInstrument(ctx context.Context, symbol string) (Instrument,
 	return instrument, nil
 }
 
+// searchResultLimit caps how many matches SearchInstruments returns.
+const searchResultLimit = 20
+
 func (c *Client) SearchInstruments(ctx context.Context, query string) ([]Instrument, error) {
 	if err := c.ensureInstruments(ctx); err != nil {
 		return nil, err
 	}
-	query = strings.ToUpper(strings.TrimSpace(query))
-	result := make([]Instrument, 0, 20)
 	c.instrumentsMu.RLock()
-	defer c.instrumentsMu.RUnlock()
+	instruments := make([]Instrument, 0, len(c.instruments))
 	for _, instrument := range c.instruments {
-		if query != "" && !strings.Contains(strings.ToUpper(instrument.Symbol+" "+instrument.Description), query) {
-			continue
-		}
-		result = append(result, instrument)
-		if len(result) == 20 {
-			break
+		instruments = append(instruments, instrument)
+	}
+	c.instrumentsMu.RUnlock()
+	return rankAndCapInstruments(instruments, query, searchResultLimit), nil
+}
+
+// instrumentMatchRank ranks how well an instrument matches the query. Lower is
+// better: 0 exact symbol, 1 symbol prefix, 2 symbol substring, 3 description-only.
+func instrumentMatchRank(inst Instrument, query string) int {
+	sym := strings.ToUpper(inst.Symbol)
+	switch {
+	case sym == query:
+		return 0
+	case strings.HasPrefix(sym, query):
+		return 1
+	case strings.Contains(sym, query):
+		return 2
+	default:
+		return 3
+	}
+}
+
+// rankAndCapInstruments filters by query, sorts deterministically (exact symbol
+// match first, then prefix/substring, then alphabetically), and caps the result.
+// The cap is applied AFTER sorting, so an exact match is never crowded out.
+func rankAndCapInstruments(instruments []Instrument, query string, limit int) []Instrument {
+	query = strings.ToUpper(strings.TrimSpace(query))
+	matches := make([]Instrument, 0, len(instruments))
+	for _, instrument := range instruments {
+		if query == "" || strings.Contains(strings.ToUpper(instrument.Symbol+" "+instrument.Description), query) {
+			matches = append(matches, instrument)
 		}
 	}
-	return result, nil
+	sort.SliceStable(matches, func(i, j int) bool {
+		ri, rj := instrumentMatchRank(matches[i], query), instrumentMatchRank(matches[j], query)
+		if ri != rj {
+			return ri < rj
+		}
+		return matches[i].Symbol < matches[j].Symbol
+	})
+	if limit > 0 && len(matches) > limit {
+		matches = matches[:limit]
+	}
+	return matches
 }
 
 func (c *Client) GetQuote(ctx context.Context, symbol string) (Quote, error) {
@@ -260,6 +434,112 @@ func (c *Client) GetQuote(ctx context.Context, symbol string) (Quote, error) {
 		}
 	}
 	return Quote{}, errors.New("quote data missing from CoreAPI response")
+}
+
+// periodIntervalMs maps the supported chart periods to the CoreAPI `interval` (bar
+// duration in MILLISECONDS, e.g. M1 == 60000 as observed from the xStation5 web client).
+var periodIntervalMs = map[string]int64{
+	"M15": 900000, "H1": 3600000, "H4": 14400000, "D1": 86400000,
+}
+
+const (
+	maxCandleCount = 10000 // upper bound a single /candles request may ask for
+	candlesPerPage = 2000  // XTB returns up to `number` per getNCandlesToDate call
+	maxCandlePages = 10    // pagination safety bound (maxCandlePages * candlesPerPage)
+)
+
+// GetCandles returns up to `count` CLOSED OHLCV bars for (symbol, period), oldest-first,
+// via the IXServerAPI.getNCandlesToDate command the xStation5 web client uses. It paginates
+// BACKWARDS (walking lastCandleTime older) since XTB returns at most ~`number` bars per
+// call. Bars flagged `complete:false` (the still-forming bar) are dropped; OHLC are absolute.
+func (c *Client) GetCandles(ctx context.Context, symbol, period string, count int) (CandleSeries, error) {
+	interval, ok := periodIntervalMs[period]
+	if !ok {
+		return CandleSeries{}, fmt.Errorf("unsupported period %q (want M15|H1|H4|D1)", period)
+	}
+	if count <= 0 || count > maxCandleCount {
+		return CandleSeries{}, fmt.Errorf("count must be in 1..%d", maxCandleCount)
+	}
+	instrument, err := c.FindInstrument(ctx, symbol)
+	if err != nil {
+		return CandleSeries{}, err
+	}
+	assetClass, err := strconv.Atoi(instrument.AssetClass)
+	if err != nil {
+		return CandleSeries{}, errors.New("instrument asset class is not numeric")
+	}
+
+	collected := make(map[int64]Candle, count)
+	lastCandleTime := time.Now().UnixMilli()
+	for pages := 0; pages < maxCandlePages && len(collected) < count; pages++ {
+		number := count - len(collected) + 1
+		if number > candlesPerPage {
+			number = candlesPerPage
+		}
+		res, err := c.sendIX(ctx, "getNCandlesToDate", map[string]any{
+			"getNCandlesToDate": map[string]any{
+				"symbol": instrument.Symbol, "quoteId": instrument.QuoteID, "assetClass": assetClass,
+				"interval": interval, "number": number, "lastCandleTime": lastCandleTime,
+			},
+		})
+		if err != nil {
+			return CandleSeries{}, err
+		}
+		page := candlesFromResponse(res)
+		if len(page) == 0 {
+			break
+		}
+		oldest := lastCandleTime
+		for _, cd := range page {
+			collected[cd.Time] = cd
+			if cd.Time < oldest {
+				oldest = cd.Time
+			}
+		}
+		if oldest >= lastCandleTime {
+			break // no older data returned -> reached the start of history
+		}
+		lastCandleTime = oldest
+	}
+
+	candles := make([]Candle, 0, len(collected))
+	for _, cd := range collected {
+		candles = append(candles, cd)
+	}
+	sort.Slice(candles, func(i, j int) bool { return candles[i].Time < candles[j].Time })
+	if len(candles) > count {
+		candles = candles[len(candles)-count:]
+	}
+	return CandleSeries{Symbol: instrument.Symbol, Period: period, IntervalMs: interval, Candles: candles}, nil
+}
+
+// candlesFromResponse extracts CLOSED bars from a getNCandlesToDate response
+// (response[].xcharthistory.xRateInfos[]), keeping only complete==true, oldest-first.
+func candlesFromResponse(res response) []Candle {
+	var rates []any
+	for _, item := range res.Response {
+		if infos := asSlice(asMap(item["xcharthistory"])["xRateInfos"]); len(infos) > 0 {
+			rates = infos
+			break
+		}
+	}
+	candles := make([]Candle, 0, len(rates))
+	for _, raw := range rates {
+		info := asMap(raw)
+		if len(info) == 0 {
+			continue
+		}
+		if complete, ok := info["complete"].(bool); ok && !complete {
+			continue // skip the still-forming bar
+		}
+		candles = append(candles, Candle{
+			Time: int64(number(info["time"])), Open: number(info["open"]),
+			High: number(info["high"]), Low: number(info["low"]),
+			Close: number(info["close"]), Volume: number(info["volume"]),
+		})
+	}
+	sort.Slice(candles, func(i, j int) bool { return candles[i].Time < candles[j].Time })
+	return candles
 }
 
 func (c *Client) PlaceMarketOrder(ctx context.Context, order MarketOrder) (TradeResult, error) {
@@ -522,7 +802,9 @@ func (c *Client) parseLogin(res response) error {
 			account := asMap(raw)
 			wt := asMap(account["wtAccountId"])
 			if stringValue(wt["accountNo"]) == c.cfg.AccountNumber {
+				c.accountMu.Lock()
 				c.account = Account{Number: c.cfg.AccountNumber, Currency: stringValue(account["currency"])}
+				c.accountMu.Unlock()
 				return nil
 			}
 		}
@@ -531,7 +813,8 @@ func (c *Client) parseLogin(res response) error {
 }
 
 func (c *Client) send(ctx context.Context, name string, payload map[string]any, withAccount bool) (response, error) {
-	if c.conn == nil {
+	conn := c.currentConn()
+	if conn == nil {
 		return response{}, errors.New("xStation client is not connected")
 	}
 	reqID := fmt.Sprintf("%s_%d_%d", name, time.Now().UnixMilli(), c.sequence.Add(1))
@@ -549,7 +832,7 @@ func (c *Client) send(ctx context.Context, name string, payload map[string]any, 
 	c.pendingMu.Unlock()
 
 	c.writeMu.Lock()
-	err := c.conn.WriteJSON(request)
+	err := conn.WriteJSON(request)
 	c.writeMu.Unlock()
 	if err != nil {
 		c.removePending(reqID)
@@ -580,7 +863,8 @@ func (c *Client) send(ctx context.Context, name string, payload map[string]any, 
 // sendIX issues an IXServerAPI command over the CoreAPI WebSocket. It mirrors
 // send but uses the IXServerAPI envelope the web client uses for order actions.
 func (c *Client) sendIX(ctx context.Context, name string, payload map[string]any) (response, error) {
-	if c.conn == nil {
+	conn := c.currentConn()
+	if conn == nil {
 		return response{}, errors.New("xStation client is not connected")
 	}
 	reqID := fmt.Sprintf("%s_%d_%d", name, time.Now().UnixMilli(), c.sequence.Add(1))
@@ -595,7 +879,7 @@ func (c *Client) sendIX(ctx context.Context, name string, payload map[string]any
 	c.pendingMu.Unlock()
 
 	c.writeMu.Lock()
-	err := c.conn.WriteJSON(request)
+	err := conn.WriteJSON(request)
 	c.writeMu.Unlock()
 	if err != nil {
 		c.removePending(reqID)
@@ -623,11 +907,20 @@ func (c *Client) sendIX(ctx context.Context, name string, payload map[string]any
 	}
 }
 
-func (c *Client) readLoop() {
-	defer c.Close()
+func (c *Client) readLoop(conn *websocket.Conn) {
 	for {
-		_, data, err := c.conn.ReadMessage()
+		_, data, err := conn.ReadMessage()
 		if err != nil {
+			// This connection died. Only react if it is STILL the current socket — an old
+			// connection's readLoop must not mark a freshly reconnected session dead or fail
+			// the new connection's in-flight calls. The keepalive loop handles reconnect.
+			c.connMu.RLock()
+			isCurrent := c.conn == conn
+			c.connMu.RUnlock()
+			if isCurrent {
+				c.alive.Store(false)
+				c.failPending()
+			}
 			return
 		}
 		var res response
